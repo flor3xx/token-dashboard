@@ -1,0 +1,5 @@
+{
+  "name": "token-dashboard",
+  "owner": { "name": "flor3xx" },
+  "plugins": [{ "name": "token-dashboard", "source": "./" }]
+}

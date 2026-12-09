@@ -1,0 +1,1 @@
+{ "name": "token-dashboard", "version": "0.1.0", "description": "Dashboard dei token per skill, MCP, plugin, agenti e modelli, con analisi e report su Desktop (/token-dashboard)", "types": "./types/index.d.ts" }
