@@ -18,6 +18,11 @@ export type Stats = {
 
 declare module 'claude-code' {
   interface PluginState {
-    'token-dashboard': { stats: Shaped<Stats>; lastReport: string | null }
+    'token-dashboard': {
+      session: Shaped<Stats>
+      scope: 'session' | 'global'
+      lastSession: string | null
+      lastGlobal: string | null
+    }
   }
 }

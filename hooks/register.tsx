@@ -4,6 +4,7 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { ModelRow, Stats, UseRow } from '../types'
 
 const PANE = 'token-dashboard'
+// Global counts: one store key that every session adds to.
 const STORE_KEY = 'stats-1'
 
 const empty = (since: number): Stats => ({
@@ -16,11 +17,15 @@ const empty = (since: number): Stats => ({
   tools: {},
 })
 
-// Change the tag when Stats' fields change: it declines what an earlier version stored.
-const stats = atom({ plugin: 'token-dashboard', key: 'stats' } as const, empty(0), {
+type Scope = 'session' | 'global'
+
+// This session's counts: fresh each session. Change the shape tag when Stats' fields change.
+const sessionStats = atom({ plugin: 'token-dashboard', key: 'session' } as const, empty(0), {
   shape: 'stats-1',
 })
-const lastReport = atom({ plugin: 'token-dashboard', key: 'lastReport' } as const, null)
+const scope = atom({ plugin: 'token-dashboard', key: 'scope' } as const, 'session' as Scope)
+const lastSession = atom({ plugin: 'token-dashboard', key: 'lastSession' } as const, null)
+const lastGlobal = atom({ plugin: 'token-dashboard', key: 'lastGlobal' } as const, null)
 
 type Section = 'skills' | 'mcp' | 'plugins' | 'agents' | 'tools'
 
@@ -68,6 +73,7 @@ export const fmt = (n: number) =>
   n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n)
 
 const modelTotal = (m: ModelRow) => m.input + m.output + m.cacheRead + m.cacheWrite
+const totalOf = (s: Stats) => Object.values(s.models).reduce((n, m) => n + modelTotal(m), 0)
 
 type Verdict = 'ottimale' | 'ottimizzabile' | 'anomalo'
 type Finding = { area: string; name: string; verdict: Verdict; why: string }
@@ -121,13 +127,13 @@ export function analyze(s: Stats): Finding[] {
   return out
 }
 
-export function report(s: Stats, now: number): string {
+export function report(s: Stats, now: number, title = 'globale'): string {
   const findings = analyze(s)
   const iso = new Date(now).toISOString()
-  const table = (title: string, rows: Record<string, UseRow>) => {
+  const table = (heading: string, rows: Record<string, UseRow>) => {
     const list = Object.entries(rows).sort((a, b) => b[1].tokens - a[1].tokens)
-    if (!list.length) return `## ${title}\n\nNessun dato.\n`
-    return `## ${title}\n\n| Nome | Chiamate | Token (stima) |\n|---|---:|---:|\n${list
+    if (!list.length) return `## ${heading}\n\nNessun dato.\n`
+    return `## ${heading}\n\n| Nome | Chiamate | Token (stima) |\n|---|---:|---:|\n${list
       .map(([n, r]) => `| ${n} | ${r.calls} | ${fmt(r.tokens)} |`)
       .join('\n')}\n`
   }
@@ -143,7 +149,7 @@ export function report(s: Stats, now: number): string {
         .join('\n')}\n`
     : 'Nessun dato.\n'
 
-  return `# Report consumi token — ${iso.slice(0, 10)}
+  return `# Report consumi token — ${title} — ${iso.slice(0, 10)}
 
 Dati raccolti dal ${new Date(s.since).toISOString().slice(0, 16).replace('T', ' ')} al ${iso.slice(0, 16).replace('T', ' ')} (UTC).
 I token dei modelli sono quelli contati dall'API; quelli di skill/MCP/plugin/agenti/tool sono stime (caratteri di input + risultato / 4).
@@ -167,11 +173,30 @@ ${table('Agenti', s.agents)}
 ${table('Altri tool', s.tools)}`
 }
 
+// The global counts in the store, empty until a session first writes.
+const readGlobal = async ($: EngineInterface): Promise<Stats> =>
+  ((await $.store.get(STORE_KEY)) as Stats | undefined) ?? empty(0)
+
+// Read-modify-write with a version check: two sessions writing at once do not drop each other's counts.
+const bumpGlobal = async ($: EngineInterface, fn: (s: Stats) => Stats, now: number) => {
+  for (let i = 0; i < 5; i++) {
+    const held = (await $.store.get(STORE_KEY, { isVersioned: true })) as { value?: Stats; version: number } | undefined
+    const base = held?.value ?? empty(now)
+    const { isSet } = await $.store.set(STORE_KEY, fn(base), { ifVersion: held?.version ?? 0 })
+    if (isSet) return
+  }
+}
+
 // Tracking must never break a tool call or a model step: a failed save is dropped.
 const save = async ($: EngineInterface, fn: (s: Stats) => Stats) => {
+  const now = await $.clock.now()
   try {
-    const next = await update($, stats, fn)
-    await $.store.set(STORE_KEY, next)
+    await update($, sessionStats, fn)
+  } catch {
+    // shortcut: a lost sample is fine for a usage dashboard.
+  }
+  try {
+    await bumpGlobal($, fn, now)
   } catch {
     // shortcut: a lost sample is fine for a usage dashboard.
   }
@@ -179,9 +204,13 @@ const save = async ($: EngineInterface, fn: (s: Stats) => Stats) => {
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
-    const kept = (await $.store.get(STORE_KEY)) as Stats | undefined
     const now = await $.clock.now()
-    await update($, stats, s => (s.since ? s : kept?.since ? kept : empty(now)))
+    await update($, sessionStats, s => (s.since ? s : empty(now)))
+    try {
+      await bumpGlobal($, s => (s.since ? s : { ...s, since: now }), now)
+    } catch {
+      // shortcut: the global dashboard starts at its first sample instead.
+    }
     await $.command.register({ name: 'token-dashboard', description: 'Apri la dashboard dei token' })
     return next(e)
   })
@@ -230,23 +259,25 @@ export const register: Register = on => {
     return r
   })
 
-
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)
-    const s = await read($, stats)
-    const saved = await read($, lastReport)
+    const glob = await readGlobal($)
+    if (e.props.placement === 'widget') {
+      return <Text>🦀 {fmt(totalOf(glob))} token</Text>
+    }
+
+    const mode = await read($, scope)
+    const isGlobal = mode === 'global'
+    const s = isGlobal ? glob : await read($, sessionStats)
+    const saved = isGlobal ? await read($, lastGlobal) : await read($, lastSession)
     const cols = Math.max(20, e.props.bodyColumns)
     const models = Object.entries(s.models).sort((a, b) => modelTotal(b[1]) - modelTotal(a[1]))
-    const total = models.reduce((n, [, m]) => n + modelTotal(m), 0)
+    const total = totalOf(s)
     const req = models.reduce((n, [, m]) => n + m.requests, 0)
     const out = models.reduce((n, [, m]) => n + m.output, 0)
     const prompt = models.reduce((n, [, m]) => n + m.input + m.cacheRead + m.cacheWrite, 0)
     const hit = prompt ? Math.round((models.reduce((n, [, m]) => n + m.cacheRead, 0) / prompt) * 100) : 0
     const warn = analyze(s).filter(f => f.verdict !== 'ottimale').length
-
-    if (e.props.placement === 'widget') {
-      return <Text>🦀 {fmt(total)} token</Text>
-    }
 
     // One accent for every bar, a dim track behind it: the bar shows the proportion, the text the number.
     const ACCENT = '#D97757'
@@ -295,15 +326,21 @@ export const register: Register = on => {
       </Box>
     )
 
+    const setScope = (v: Scope) => update($, scope, () => v)
+
     const analyzeNow = async () => {
       try {
         const now = await $.clock.now()
+        const day = new Date(now).toISOString().slice(0, 10)
         // shortcut: ~/Desktop is fixed (the user's XDG desktop); without HOME it falls back to the session folder.
         const home = await $.env.get('HOME')
-        const name = `report_${new Date(now).toISOString().slice(0, 10)}.md`
+        const sid = (await $.session.id()).slice(0, 8)
+        const name = isGlobal ? `report_globale_${day}.md` : `report_sessione_${sid}_${day}.md`
         const path = home ? `${home}/Desktop/${name}` : name
-        await $.fs.write(path, report(await read($, stats), now))
-        await update($, lastReport, () => path)
+        const data = isGlobal ? await readGlobal($) : await read($, sessionStats)
+        await $.fs.write(path, report(data, now, isGlobal ? 'globale' : `sessione ${sid}`))
+        if (isGlobal) await update($, lastGlobal, () => path)
+        else await update($, lastSession, () => path)
         $.ui.toast(`Report scritto: ${path}`)
       } catch (err) {
         $.ui.toast(`Report non scritto: ${(err as Error).message}`)
@@ -312,9 +349,13 @@ export const register: Register = on => {
 
     return (
       <Box flexDirection="column">
-        <Box justifyContent="space-between" alignItems="center">
+        <Box gap={1}>
+          <Button key="tab-session" variant={isGlobal ? 'secondary' : 'primary'} label="Sessione" onPress={() => setScope('session')} />
+          <Button key="tab-global" variant={isGlobal ? 'primary' : 'secondary'} label="Globale" onPress={() => setScope('global')} />
+        </Box>
+        <Box justifyContent="space-between" alignItems="center" marginTop={1}>
           <Box flexDirection="column">
-            <Text dimColor>Token totali</Text>
+            <Text dimColor>{isGlobal ? 'Token totali, tutte le sessioni' : 'Token di questa sessione'}</Text>
             <Text bold color={ACCENT}>
               {fmt(total)}
             </Text>

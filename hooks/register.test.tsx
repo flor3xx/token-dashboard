@@ -38,10 +38,13 @@ test('analyze flags low cache, huge results and keeps the rest optimal', async (
   expect(by('claude-opus-5-5')).toBe('anomalo')
   expect(by('github')).toBe('ottimizzabile')
   expect(by('Bash')).toBe('anomalo')
-  expect(report({ since: 0, models: {}, skills: {}, mcp: {}, plugins: {}, agents: {}, tools: {} }, 0)).toContain('# Report consumi token — 1970-01-01')
+  expect(report({ since: 0, models: {}, skills: {}, mcp: {}, plugins: {}, agents: {}, tools: {} }, 0)).toContain('# Report consumi token — globale — 1970-01-01')
 })
 
 test('a tool call shows up in the pane', async ($, on) => {
+  on('clock.now', () => ({ value: 1_000 }))
+  on('store.get', () => ({ value: undefined }))
+  on('store.set', () => ({ value: { isSet: true, version: 1 } }))
   on('command.register', () => ({ value: { command: 'token-dashboard' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
